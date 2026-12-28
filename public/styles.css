@@ -1829,7 +1829,7 @@ tbody tr:last-child td {
 
 .summary-table th:nth-child(n + 2),
 .summary-table td:nth-child(n + 2) {
-  width: 7.1818%;
+  width: auto;
   text-align: center;
 }
 
@@ -1864,6 +1864,19 @@ tbody tr:last-child td {
   min-width: 0;
   text-align: center;
   font-variant-numeric: tabular-nums;
+}
+
+.summary-table .summary-input {
+  padding-inline: 3px;
+}
+
+.employee-payroll-table input[name="manualAdvance"] {
+  min-width: 92px;
+}
+
+input[name="manualAdvance"][aria-invalid="true"] {
+  border-color: var(--danger);
+  background: #fff3f3;
 }
 
 @media (max-width: 760px) {

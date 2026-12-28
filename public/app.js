@@ -3571,8 +3571,7 @@ async function loadEmployeePayrollReport() {
   await runWithButton(els.loadReport, async () => {
     const month = els.reportMonthInput.value || currentMonth();
     const data = await api(`/api/reports/employee-payroll?month=${encodeURIComponent(month)}`);
-    state.employeePayrollReport = data.report;
-    state.permissions.canManageReports = Boolean(data.canManage);
+    state.employeePayrollReport = { ...data.report, canEditAdvances: Boolean(data.canManage) };
     renderEmployeePayrollReport();
     showNotice(els.reportsNotice, '');
   }, els.reportsNotice);
@@ -4198,7 +4197,7 @@ function renderEmployeePayrollReport() {
   const employeeReport = state.employeePayrollReport;
   if (!employeeReport) return;
   els.reportDetailsTitle.textContent = `${employeeReport.title} · ${formatMonth(employeeReport.month)}`;
-  els.saveAdminPayrollReport.classList.add('is-hidden');
+  els.saveAdminPayrollReport.classList.toggle('is-hidden', !employeeReport.canEditAdvances);
   els.reportContent.replaceChildren();
   syncEmployeePayrollFilters(employeeReport);
 
@@ -4232,7 +4231,7 @@ function renderEmployeePayrollReport() {
     tbody.append(row);
   } else {
     for (const rowData of filteredRows) {
-      tbody.append(buildEmployeePayrollRow(rowData, columns));
+      tbody.append(buildEmployeePayrollRow(rowData, columns, employeeReport.canEditAdvances));
     }
   }
   table.append(tbody);
@@ -4264,6 +4263,7 @@ function employeePayrollColumns() {
     { key: 'bonus', label: 'Бонус', numeric: true },
     { key: 'premium', label: 'Премия', numeric: true },
     { key: 'claims', label: 'Претензии', numeric: true },
+    { key: 'manualAdvance', label: 'Аванс ручной', numeric: true },
     { key: 'advanceTotal', label: 'Итого аванс', numeric: true },
     { key: 'salaryTotal', label: 'Итого ЗП', numeric: true },
     { key: 'payrollFund', label: 'Фонд оплаты', numeric: true },
@@ -4372,15 +4372,130 @@ function calculateEmployeePayrollTotals(rows, columns) {
   }
   for (const row of rows) {
     for (const key of Object.keys(totals)) {
+      if (key === 'manualAdvance' && !validManualAdvance(row[key])) continue;
       totals[key] += toNumber(row[key]);
     }
   }
   return totals;
 }
 
-function buildEmployeePayrollRow(rowData, columns) {
+function validManualAdvance(value) {
+  const text = String(value ?? '').trim();
+  return !text || (/^\d*([,.]\d{1,2})?$/.test(text) && toNumber(text) > 0 && toNumber(text) <= 10_000_000);
+}
+
+function validateManualAdvanceInput(input) {
+  const valid = validManualAdvance(input.value);
+  input.setCustomValidity(valid ? '' : 'Введите сумму от 0,01 до 10 000 000 ₽ или очистите поле.');
+  input.setAttribute('aria-invalid', String(!valid));
+  return valid;
+}
+
+function manualAdvanceInput(value, name) {
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.name = 'manualAdvance';
+  input.inputMode = 'decimal';
+  input.value = value || '';
+  input.setAttribute('aria-label', `Аванс ручной: ${name}`);
+  input.title = 'Положительная сумма в рублях. Чтобы убрать аванс, очистите поле.';
+  validateManualAdvanceInput(input);
+  return input;
+}
+
+function updatePayrollAdvance(input) {
+  const report = state.employeePayrollReport;
+  if (!report?.canEditAdvances || report.saving) return;
+  const row = report.rows.find((item) => item.id === input.dataset.payrollId);
+  if (!row) return;
+  // Use the server's amounts as the baseline, including premiums and distributed claims.
+  row.original ??= { manualAdvance: row.manualAdvance, salaryTotal: row.salaryTotal, payrollFund: row.payrollFund };
+  row.manualAdvance = input.value.trim();
+  const amount = validateManualAdvanceInput(input) ? toNumber(row.manualAdvance) : 0;
+  const delta = amount - toNumber(row.original.manualAdvance);
+  row.salaryTotal = Math.round((toNumber(row.original.salaryTotal) - delta) * 100) / 100;
+  row.payrollFund = Math.round((toNumber(row.original.payrollFund) + delta) * 100) / 100;
+  const element = input.closest('tr');
+  for (const key of ['salaryTotal', 'payrollFund']) {
+    const cell = element.querySelector(`[data-payroll-field="${key}"]`);
+    cell.textContent = formatMoney(row[key]);
+    cell.classList.toggle('report-negative-cell', isNegativeEmployeePayrollTotal(key, row[key]));
+  }
+  const totals = calculateEmployeePayrollTotals(filteredEmployeePayrollRows(report.rows), employeePayrollColumns());
+  for (const key of ['manualAdvance', 'salaryTotal', 'payrollFund']) {
+    els.reportContent.querySelector(`[data-payroll-total="${key}"]`).textContent = formatMoney(totals[key]);
+  }
+}
+
+async function saveEmployeeAdvances() {
+  const report = state.employeePayrollReport;
+  if (!report?.canEditAdvances || report.saving) return;
+  const changes = report.rows.filter((row) => row.original && row.manualAdvance !== row.original.manualAdvance);
+  if (!changes.length) {
+    showNotice(els.reportsNotice, 'Нет изменений аванса.');
+    return;
+  }
+  const invalid = changes.find((row) => !validManualAdvance(row.manualAdvance));
+  if (invalid) {
+    showNotice(els.reportsNotice, `${invalid.fullName}, ${invalid.pointName}: введите положительную сумму аванса до 10 000 000 ₽ или очистите поле.`, 'error');
+    els.reportContent.querySelector('input[name="manualAdvance"]:invalid')?.reportValidity();
+    return;
+  }
+  await runWithButton(els.saveAdminPayrollReport, async () => {
+    report.saving = true;
+    const lockInputs = (disabled) => {
+      els.reportContent.querySelectorAll('input[name="manualAdvance"]').forEach((input) => { input.disabled = disabled; });
+    };
+    lockInputs(true);
+    try {
+      const data = await api('/api/reports/employee-payroll', {
+        method: 'POST',
+        body: {
+          month: report.month,
+          rows: changes.map(({ pointId, employeeId, manualAdvance, original }) => ({
+            pointId, employeeId, manualAdvance, previous: original.manualAdvance,
+          })),
+        },
+      });
+      // Sync only these fields so unsaved day edits in the open schedule survive.
+      const schedule = state.schedule;
+      if (schedule?.month === report.month) {
+        const amounts = new Map(data.report.rows.filter((row) => row.pointId === schedule.pointId)
+          .map((row) => [row.employeeId, row.manualAdvance]));
+        for (const row of schedule.rows) {
+          if (!amounts.has(row.employeeId)) continue;
+          const original = schedule.summaryRows?.find((item) => item.employeeId === row.employeeId);
+          if ((row.manualAdvance || '') === (original?.manualAdvance || '')) row.manualAdvance = amounts.get(row.employeeId);
+          if (original) original.manualAdvance = amounts.get(row.employeeId);
+        }
+        renderScheduleSummary();
+      }
+      if (state.employeePayrollReport !== report) return;
+      state.employeePayrollReport = { ...data.report, canEditAdvances: true };
+      renderEmployeePayrollReport();
+      const warning = storageWarningText(data.storage);
+      showNotice(els.reportsNotice, ['Авансы сохранены в графиках.', warning].filter(Boolean).join(' '),
+        warning ? 'warning' : 'success');
+    } finally {
+      report.saving = false;
+      if (state.employeePayrollReport === report) lockInputs(false);
+    }
+  }, els.reportsNotice);
+}
+
+function buildEmployeePayrollRow(rowData, columns, canEdit = false) {
   const row = document.createElement('tr');
   for (const column of columns) {
+    if (column.key === 'manualAdvance' && canEdit) {
+      const cell = appendCell(row, '', 'numeric-cell');
+      const input = manualAdvanceInput(rowData.manualAdvance, `${rowData.fullName}, ${rowData.pointName}`);
+      input.className = 'report-number-input';
+      input.dataset.reportField = column.key;
+      input.dataset.payrollId = rowData.id;
+      input.disabled = Boolean(state.employeePayrollReport?.saving);
+      cell.append(input);
+      continue;
+    }
     const value = column.numeric
       ? formatMoney(toNumber(rowData[column.key]))
       : rowData[column.key] || '';
@@ -4389,7 +4504,8 @@ function buildEmployeePayrollRow(rowData, columns) {
       column.key === 'fullName' ? 'report-name-cell' : '',
       isNegativeEmployeePayrollTotal(column.key, rowData[column.key]) ? 'report-negative-cell' : '',
     ].filter(Boolean).join(' ');
-    appendCell(row, value, classNames);
+    const cell = appendCell(row, value, classNames);
+    if (column.numeric) cell.dataset.payrollField = column.key;
   }
   return row;
 }
@@ -4405,7 +4521,8 @@ function buildEmployeePayrollFooter(totals, columns) {
     if (column.key === 'fullName') {
       appendCell(row, 'Итого', 'summary-total-label');
     } else if (column.numeric) {
-      appendCell(row, formatMoney(toNumber(totals[column.key])), 'numeric-cell');
+      const cell = appendCell(row, formatMoney(toNumber(totals[column.key])), 'numeric-cell');
+      cell.dataset.payrollTotal = column.key;
     } else {
       appendCell(row, '');
     }
@@ -4525,6 +4642,10 @@ function reportNumberInput(rowData, field, canManage) {
 function handleReportContentInput(event) {
   const input = event.target.closest('[data-report-field]');
   if (!input) return;
+  if (state.selectedReportId === 'employee-payroll' && input.dataset.reportField === 'manualAdvance') {
+    updatePayrollAdvance(input);
+    return;
+  }
   if (state.selectedReportId === 'management-report' && state.managementReport) {
     updateManagementReportRow(input);
     return;
@@ -4614,6 +4735,10 @@ function calculateAdminPayrollPayable(row) {
 }
 
 async function saveAdminPayrollReport() {
+  if (state.selectedReportId === 'employee-payroll') {
+    await saveEmployeeAdvances();
+    return;
+  }
   if (state.selectedReportId === 'management-report') {
     await saveManagementReport();
     return;
@@ -7171,6 +7296,7 @@ function renderAudit(events) {
     'user.role_changed': 'Изменены права доступа',
     'user.password_changed': 'Обновлён пароль',
     'schedule.saved': 'График сохранён',
+    'reports.employee_advances_saved': 'Ручные авансы сохранены из отчёта',
     'task.created': 'Создана задача',
     'request.created': 'Создана заявка',
     'request.updated': 'Обновлена заявка',
@@ -7280,20 +7406,19 @@ function canEditScheduleRow(scheduleRow) {
 
 function scheduleRowsForSummary() {
   if (!state.schedule) return [];
-  const rows = Array.isArray(state.schedule.summaryRows)
-    ? state.schedule.summaryRows
-    : state.schedule.rows || [];
-  const summaryRows = rows.filter((row) => !isRunnerScheduleRow(row));
-  if (state.user?.role === 'employee' || state.user?.role === 'runner') {
-    return summaryRows.filter((row) => row.employeeId === state.user.id);
-  }
-  return summaryRows;
+  // JSON separates summaryRows from rows. Calculate and edit the same objects that we save.
+  const rows = state.schedule.rows.filter((row) => !isRunnerScheduleRow(row));
+  if (canViewScheduleFinancials()) return rows;
+  return rows.filter((row) => row.employeeId === state.user?.id);
 }
 
 function scheduleRowsForSave() {
   if (!state.schedule) return [];
   const rows = state.schedule.rows || [];
-  if (state.canManageAllSchedule) return rows;
+  if (state.canManageAllSchedule) {
+    const originals = new Map((state.schedule.summaryRows || []).map((r) => [r.employeeId, r.manualAdvance || '']));
+    return rows.map((row) => ({ ...row, previousManualAdvance: originals.get(row.employeeId) || '' }));
+  }
   return rows.filter((row) => row.employeeId === state.user?.id);
 }
 
@@ -7346,6 +7471,7 @@ function visibleSummaryColumns() {
     { key: 'issuedPay', label: 'Бонус' },
     { key: 'bonusExtra', label: 'Премия', financial: true },
     { key: 'claims', label: 'Претензии' },
+    { key: 'manualAdvance', label: 'Аванс ручной', financial: true },
     { key: 'advanceTotal', label: 'Итого аванс' },
     { key: 'salaryTotal', label: 'Итого ЗП' },
     { key: 'payrollFund', label: 'Фонд оплаты', financial: true },
@@ -7572,7 +7698,8 @@ function updateScheduleFromInput(event) {
     row.employeeName = employee ? employee.fullName : '';
     row.rowType = employee?.rowType || row.rowType || 'employee';
     applyEmployeePremium(row, employee);
-    if (previousEmployeeId && previousEmployeeId !== row.employeeId) {
+      if (previousEmployeeId && previousEmployeeId !== row.employeeId) {
+        row.manualAdvance = '';
       rememberRemovedScheduleEmployee(previousEmployeeId);
     }
     forgetRemovedScheduleEmployee(row.employeeId);
@@ -7634,6 +7761,7 @@ function renderScheduleSummary() {
     appendCell(row, formatMoney(totals.issuedPay), 'numeric-cell');
     if (canViewScheduleFinancials()) row.append(summaryInputCell(scheduleRow, 'bonusExtra'));
     row.append(summaryInputCell(scheduleRow, 'claims'));
+    if (canViewScheduleFinancials()) row.append(summaryInputCell(scheduleRow, 'manualAdvance'));
     appendCell(row, formatMoney(totals.advanceTotal), 'numeric-cell advance-total-cell');
     appendCell(row, formatMoney(totals.salaryTotal), 'numeric-cell salary-total-cell');
     if (canViewScheduleFinancials()) {
@@ -7660,6 +7788,7 @@ function renderSummaryFooter() {
     acc.issuedPay += rowTotals.issuedPay;
     acc.bonusExtra += toNumber(scheduleRow.bonusExtra);
     acc.claims += toNumber(scheduleRow.claims);
+    acc.manualAdvance += rowTotals.manualAdvance;
     acc.advanceTotal += rowTotals.advanceTotal;
     acc.salaryTotal += rowTotals.salaryTotal;
     acc.payrollFund += rowTotals.payrollFund;
@@ -7673,6 +7802,7 @@ function renderSummaryFooter() {
     issuedPay: 0,
     bonusExtra: 0,
     claims: 0,
+    manualAdvance: 0,
     advanceTotal: 0,
     salaryTotal: 0,
     payrollFund: 0,
@@ -7688,6 +7818,7 @@ function renderSummaryFooter() {
   appendCell(row, formatMoney(totals.issuedPay), 'numeric-cell');
   if (canViewScheduleFinancials()) appendCell(row, formatMoney(totals.bonusExtra), 'numeric-cell');
   appendCell(row, formatMoney(totals.claims), 'numeric-cell');
+  if (canViewScheduleFinancials()) appendCell(row, formatMoney(totals.manualAdvance), 'numeric-cell');
   appendCell(row, formatMoney(totals.advanceTotal), 'numeric-cell');
   appendCell(row, formatMoney(totals.salaryTotal), 'numeric-cell');
   if (canViewScheduleFinancials()) appendCell(row, formatMoney(totals.payrollFund), 'numeric-cell');
@@ -7699,7 +7830,7 @@ function summaryInputCell(scheduleRow, field) {
   cell.className = ['numeric-cell', `${field}-cell`].join(' ');
   const isPremiumField = field === 'bonusExtra';
   const isClaimsField = field === 'claims';
-  if (!state.canEditSchedule || isClaimsField) {
+  if (!state.canEditSchedule || isClaimsField || (field === 'manualAdvance' && !state.canManageAllSchedule)) {
     cell.textContent = formatMoney(toNumber(scheduleRow[field]));
     if (isClaimsField) {
       const assignedElsewhere = scheduleRow.claimAssignedPointId
@@ -7710,6 +7841,13 @@ function summaryInputCell(scheduleRow, field) {
           : 'Претензии перенесены из раздела Претензии.'
         : 'Претензии редактируются только через раздел Претензии.';
     }
+    return cell;
+  }
+  if (field === 'manualAdvance') {
+    const input = manualAdvanceInput(scheduleRow[field], scheduleRow.employeeName);
+    input.className = 'summary-input';
+    input.dataset.field = field;
+    cell.append(input);
     return cell;
   }
   const input = document.createElement('input');
@@ -7735,7 +7873,7 @@ function summaryInputCell(scheduleRow, field) {
   return cell;
 }
 
-function calculateEmployeeSummary(scheduleRow, daysInMonth) {
+function scheduleShiftTotals(scheduleRow, daysInMonth) {
   let rateFirstHalf = 0;
   let rateSecondHalf = 0;
   let issuedTotal = 0;
@@ -7752,18 +7890,34 @@ function calculateEmployeeSummary(scheduleRow, daysInMonth) {
     issuedTotal += issued;
   }
 
-  const issuedPay = issuedTotal * 5;
+  return { rateFirstHalf, rateSecondHalf, issuedTotal, issuedPay: issuedTotal * 5 };
+}
+
+function calculateEmployeeSummary(scheduleRow, daysInMonth) {
+  const { rateFirstHalf, rateSecondHalf, issuedTotal, issuedPay } = scheduleShiftTotals(scheduleRow, daysInMonth);
   const bonusExtra = toNumber(scheduleRow.bonusExtra);
   const claims = toNumber(scheduleRow.claims);
+  const manualAdvance = validManualAdvance(scheduleRow.manualAdvance) ? toNumber(scheduleRow.manualAdvance) : 0;
+  const accrued = rateSecondHalf + issuedPay + bonusExtra - claims;
+  let salaryTotal = accrued - toNumber(scheduleRow.salaryCard) - manualAdvance;
+  if (!canViewScheduleFinancials()) {
+    const saved = state.schedule?.summaryRows?.find((row) => row.employeeId === scheduleRow.employeeId);
+    if (saved?.personalSalaryTotal != null) {
+      // The server masks individual amounts. Preview only the difference from edited shifts.
+      const base = scheduleShiftTotals(saved, daysInMonth);
+      salaryTotal = toNumber(saved.personalSalaryTotal) + (rateSecondHalf - base.rateSecondHalf) + (issuedPay - base.issuedPay);
+    }
+  }
 
   return {
     rateFirstHalf,
     rateSecondHalf,
     issuedTotal,
     issuedPay,
+    manualAdvance,
     advanceTotal: rateFirstHalf - toNumber(scheduleRow.advanceCard),
-    salaryTotal: rateSecondHalf + issuedPay + bonusExtra - claims - toNumber(scheduleRow.salaryCard),
-    payrollFund: rateFirstHalf + rateSecondHalf + issuedPay + bonusExtra - claims,
+    salaryTotal,
+    payrollFund: rateFirstHalf + accrued + manualAdvance,
   };
 }
 
@@ -7774,6 +7928,7 @@ function updateSummaryInput(event) {
   if (!rowElement || !state.schedule) return;
   const row = state.schedule.rows.find((item) => item.id === rowElement.dataset.rowId);
   if (!row) return;
+  if (input.dataset.field === 'manualAdvance') validateManualAdvanceInput(input);
   row[input.dataset.field] = input.value.trim();
   input.title = row[input.dataset.field];
   updateSummaryTotals(rowElement, row);
@@ -7806,6 +7961,7 @@ function addScheduleRow() {
     rowType: 'employee',
     advanceCard: '',
     salaryCard: '',
+    manualAdvance: '',
     bonusExtra: defaultEmployee?.premium?.active || defaultEmployee?.premium?.assignedPointId
       ? defaultEmployee.premium.amount
       : '',
@@ -7867,6 +8023,11 @@ function applyEmployeePremium(scheduleRow, employee) {
 
 async function saveSchedule() {
   if (!state.canEditSchedule || !state.schedule) return;
+  const invalidAdvance = els.summaryBody.querySelector('input[name="manualAdvance"]:invalid');
+  if (invalidAdvance) {
+    invalidAdvance.reportValidity();
+    return;
+  }
   await runWithButton(els.saveScheduleButton, async () => {
     const data = await api('/api/schedule', {
       method: 'POST',
@@ -7885,6 +8046,11 @@ async function saveSchedule() {
       daysInMonth: state.schedule.daysInMonth,
     };
     renderSchedule();
+    const payroll = state.employeePayrollReport;
+    if (state.selectedReportId === 'employee-payroll' && payroll?.month === data.schedule.month
+      && !payroll.saving && !payroll.rows.some((row) => row.original)) {
+      await loadEmployeePayrollReport();
+    }
     await loadAudit();
     const storageWarning = storageWarningText(data.storage);
     showNotice(

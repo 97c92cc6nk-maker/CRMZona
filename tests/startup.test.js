@@ -148,6 +148,103 @@ test('saved schedule employee stays selected even when absent from the active di
   assert.equal(readOnly.children.length, 0);
 });
 
+test('schedule and filtered employee payroll edit the same positive manual advance and update totals live', () => {
+  const context = apiFixture(async () => {});
+  function node(tagName) {
+    return {
+      tagName, children: [], dataset: {}, attributes: {}, className: '',
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+      setAttribute(key, value) { this.attributes[key] = value; },
+      setCustomValidity(message) { this.validationMessage = message; },
+      classList: { toggle() {} },
+    };
+  }
+  context.document.createElement = node;
+  context.schedule = { month: '2026-12', daysInMonth: 31, pointId: 'p1', rows: [
+    { employeeId: 'e1', id: 'r1', employeeName: 'Name', manualAdvance: '15', advanceCard: '10', salaryCard: '20',
+      days: { 1: { rateRub: '100' }, 16: { rateRub: '200', issuedCount: '4' } } },
+    { employeeId: 'e2', id: 'r2', employeeName: 'Other', manualAdvance: '', days: {} },
+  ] };
+  context.schedule.summaryRows = structuredClone(context.schedule.rows);
+  context.body = node('tbody');
+  context.footer = node('tfoot');
+  const evaluate = (code) => vm.runInContext(code, context);
+  evaluate(`state.schedule = schedule; state.user = { role: 'owner', id: 'owner' };
+    state.canEditSchedule = state.canManageAllSchedule = state.canViewScheduleFinancials = true;
+    els.summaryBody = body; els.summaryFooter = footer; renderScheduleSummary();`);
+  const index = evaluate("visibleSummaryColumns().findIndex((column) => column.key === 'manualAdvance')");
+  assert.equal(evaluate('visibleSummaryColumns()')[index + 1].key, 'advanceTotal');
+  assert.equal(evaluate('employeePayrollColumns()')[index + 1].key, 'manualAdvance');
+  assert.equal(evaluate('employeePayrollColumns()')[index + 2].key, 'advanceTotal');
+  const line = context.body.children[0];
+  const input = line.children[index].children[0];
+  assert.match(input.attributes['aria-label'], /Аванс ручной/);
+  assert.equal(input.value, '15');
+  line.querySelector = (selector) => line.children.find((cell) => cell.className.includes(selector.slice(1)));
+  input.closest = () => line;
+  input.matches = (selector) => selector === '.summary-input';
+  context.input = input;
+  for (const bad of ['0', '0,00', '-10', '1e3', '3,141', 'a', '10000001']) {
+    input.value = bad;
+    evaluate('updateSummaryInput({target: input})');
+    assert.ok(input.validationMessage);
+  }
+  input.value = '32,50';
+  evaluate('updateSummaryInput({target: input}); renderScheduleSummary()');
+  assert.equal(input.validationMessage, '');
+  const saved = evaluate('scheduleRowsForSave()')[0];
+  assert.equal(saved.manualAdvance, '32,50');
+  assert.equal(saved.previousManualAdvance, '15');
+  assert.equal(context.body.children[0].children[index].children[0].value, '32,50');
+  const total = context.footer.children[0].children;
+  for (const [offset, expected] of ['32,5', '90', '167,5', '352,5'].entries()) {
+    assert.equal(total[index + offset].textContent, expected);
+  }
+  evaluate('state.canViewScheduleFinancials = state.canManageAllSchedule = false; state.user = { role: "employee", id: "e1" };');
+  assert.equal(evaluate('visibleSummaryColumns().some(c => c.key === "manualAdvance")'), false);
+  assert.equal(evaluate('scheduleRowsForSummary().length'), 1);
+  assert.equal(evaluate('summaryInputCell(schedule.rows[0], "manualAdvance").children.length'), 0);
+  context.schedule.summaryRows[0].personalSalaryTotal = 185;
+  context.schedule.rows[0].manualAdvance = '';
+  assert.equal(evaluate('calculateEmployeeSummary(schedule.rows[0], 31).salaryTotal'), 185);
+  context.schedule.rows[0].days[16].rateRub = '220';
+  assert.equal(evaluate('calculateEmployeeSummary(schedule.rows[0], 31).salaryTotal'), 205);
+
+  context.data = { id: 'p1:e1', pointId: 'p1', employeeId: 'e1', manualAdvance: '15', salaryTotal: '185', payrollFund: '335', advanceTotal: '90' };
+  context.other = { ...context.data, pointId: 'p2', id: 'p2:e1' };
+  const columns = evaluate('employeePayrollColumns()');
+  const payrollIndex = columns.findIndex((column) => column.key === 'manualAdvance');
+  const readOnly = evaluate('buildEmployeePayrollRow(data, employeePayrollColumns(), false)');
+  assert.equal(readOnly.children[payrollIndex].children.length, 0);
+  context.payrollFooter = node('tfoot');
+  evaluate(`state.selectedReportId = 'employee-payroll';
+    state.employeePayrollFilters.pointId = 'p1';
+    state.employeePayrollReport = { rows: [data, other], canEditAdvances: true };
+    els.reportContent = payrollFooter;`);
+  const row = evaluate('buildEmployeePayrollRow(data, employeePayrollColumns(), true)');
+  const reportInput = row.children[payrollIndex].children[0];
+  const foot = evaluate('buildEmployeePayrollFooter(calculateEmployeePayrollTotals([data], employeePayrollColumns()), employeePayrollColumns())');
+  row.querySelector = (selector) => row.children.find((cell) => selector.includes(`"${cell.dataset.payrollField}"`));
+  context.payrollFooter.querySelector = (selector) => foot.children[0].children.find((cell) => selector.includes(`"${cell.dataset.payrollTotal}"`));
+  reportInput.closest = (selector) => selector === 'tr' ? row : reportInput;
+  context.reportInput = reportInput;
+  for (const value of ['2', '250', '250,50']) {
+    reportInput.value = value;
+    evaluate('handleReportContentInput({ target: reportInput })');
+  }
+  assert.equal(context.data.salaryTotal, -50.5);
+  assert.equal(context.data.payrollFund, 570.5);
+  assert.equal(context.data.advanceTotal, '90');
+  assert.equal(context.other.manualAdvance, '15');
+  assert.equal(foot.children[0].children[payrollIndex].textContent, '250,5');
+  assert.equal(foot.children[0].children[payrollIndex + 3].textContent, '570,5');
+  reportInput.value = '';
+  evaluate('handleReportContentInput({ target: reportInput })');
+  assert.equal(context.data.salaryTotal, 200);
+  assert.equal(context.data.payrollFund, 320);
+});
+
 test('management report keeps aligned column metadata, accessible inputs, full addresses and totals', () => {
   const context = apiFixture(async () => {});
   function node(tagName) {

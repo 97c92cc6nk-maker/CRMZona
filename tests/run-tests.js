@@ -765,6 +765,17 @@ test('employee payroll report calculates monthly schedule totals', () => {
   assert.equal(report.rows[0].salaryTotal, '675');
   assert.equal(report.rows[0].payrollFund, '795');
   assert.equal(report.totals.payrollFund, '795');
+  assert.equal(report.totals.manualAdvance, '0');
+
+  schedules['moscow_6231:2026-07'].rows[0].manualAdvance = '700,50';
+  const edited = buildEmployeePayrollReport(users, schedules, claims, '2026-07', users[0]);
+  assert.equal(edited.rows[0].manualAdvance, '700.5');
+  assert.equal(edited.totals.manualAdvance, '700.5');
+  assert.equal(edited.rows[0].advanceTotal, '50');
+  assert.equal(edited.rows[0].salaryTotal, '-25.5');
+  assert.equal(edited.totals.salaryTotal, '-25.5');
+  assert.equal(edited.rows[0].payrollFund, '1495.5');
+  assert.equal(edited.totals.payrollFund, '1495.5');
 });
 
 test('employee payroll report access shows all points and supports admin ownership metadata', () => {
@@ -1224,6 +1235,60 @@ test('report HTTP APIs enforce current partner point and report permissions on e
   assert.equal((await getReport('expense-report')).status, 403);
 });
 
+test('employee payroll can change only manual advances in the original schedules, with permissions and conflict checks', async (t) => {
+  const store = createTempStore();
+  const { users, schedules, month, pointIds, partner, claims } = partnerReportFixture();
+  const [pointId, secondPoint] = pointIds;
+  const employeeId = 'shared-worker';
+  const worker = users.find((user) => user.id === employeeId);
+  const admin = users.find((user) => user.id === 'admin-0');
+  users.find((user) => user.id === 'admin-1').allowedPoints = [];
+  worker.allowedSections = ['schedule', 'reports'];
+  worker.allowedReports = ['employee-payroll'];
+  admin.allowedSections.push('schedule');
+  store.saveJson('users.json', users);
+  store.saveJson('schedules.json', schedules);
+  store.saveJson('claims.json', claims);
+  const server = http.createServer(createRequestHandler(store));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise((resolve) => server.close(resolve)); fs.rmSync(store.dataDir, { recursive: true, force: true }); });
+  const base = `http://127.0.0.1:${server.address().port}/api/reports/employee-payroll`;
+  const headers = (id) => ({ Cookie: `session=${store.createSession(id)}`, 'Content-Type': 'application/json' });
+  const post = (id, rows) => fetch(base, { method: 'POST', headers: headers(id), body: JSON.stringify({ month, rows }) });
+  const get = async (id) => (await fetch(`${base}?month=${month}`, { headers: headers(id) })).json();
+  const edit = { pointId, employeeId, manualAdvance: '12,50', previous: '', days: {}, salaryCard: '999' };
+  for (const id of [worker.id, partner.id, 'admin-1']) {
+    assert.equal((await get(id)).canManage, false);
+    assert.equal((await post(id, [edit])).status, 403);
+  }
+  assert.equal((await get(admin.id)).canManage, true);
+  assert.equal((await post(admin.id, [edit, { ...edit, pointId: secondPoint, manualAdvance: '0' }])).status, 400);
+  assert.deepEqual(store.loadJson('schedules.json', {}), schedules);
+  for (const employeeId of ['shared-runner', 'report-owner', 'unknown-worker']) {
+    assert.equal((await post('report-owner', [{ ...edit, employeeId }])).status, 403);
+  }
+  const old = store.getSchedule(pointId, month, users[0]);
+  const saved = await post(admin.id, [edit, { ...edit, pointId: secondPoint, manualAdvance: '5' }]);
+  assert.equal(saved.status, 200, await saved.clone().text());
+  const { report } = await saved.json();
+  assert.equal(report.totals.manualAdvance, '17.5');
+  assert.equal(report.rows.find((row) => row.pointId === pointId).salaryTotal, '-2.5');
+  assert.deepEqual(store.loadJson('schedules.json', {})[`${pointId}:${month}`].rows[0],
+    { ...schedules[`${pointId}:${month}`].rows[0], manualAdvance: '12.5' });
+  assert.equal(store.getSchedule(pointId, month, admin).rows.find((row) => row.employeeId === employeeId).manualAdvance, '12.5');
+  assert.equal((await post('report-owner', [edit])).status, 409);
+  assert.throws(() => store.saveSchedule(admin, pointId, month, old.rows.map((row) => ({
+    ...row, previousManualAdvance: '', manualAdvance: '',
+  }))), (e) => e.status === 409);
+  assert.equal((await post('report-owner', [{ ...edit, previous: '12.5', manualAdvance: '' }])).status, 200);
+  assert.equal((await get('report-owner')).report.totals.manualAdvance, '5');
+  const otherMonth = '2026-12';
+  assert.equal((await fetch(base, { method: 'POST', headers: headers('report-owner'),
+    body: JSON.stringify({ month: otherMonth, rows: [edit] }) })).status, 200);
+  assert.equal(store.getSchedule(pointId, otherMonth, admin).rows.find((row) => row.employeeId === employeeId).manualAdvance, '12.5');
+  assert.equal(store.getSchedule(pointId, month, admin).rows.find((row) => row.employeeId === employeeId).manualAdvance, '');
+});
+
 test('management report combines payroll, rent, expenses, tax, and manual fields', () => {
   const users = [
     {
@@ -1344,6 +1409,11 @@ test('management report combines payroll, rent, expenses, tax, and manual fields
   assert.equal(report.totals.additionalIncome, '300');
   assert.equal(report.totals.taxes, '3200');
   assert.equal(report.totals.profit, '-9075');
+  schedules['moscow_6231:2026-08'].rows[0].manualAdvance = '50';
+  const afterAdvance = buildManagementReport(users, schedules, [], expenses, retailPoints, companies, reports, '2026-08');
+  assert.equal(afterAdvance.rows.find((item) => item.pointId === 'moscow_6231').salary, '3700');
+  assert.equal(afterAdvance.totals.salary, '3700');
+  delete schedules['moscow_6231:2026-08'].rows[0].manualAdvance;
 });
 
 for (const mode of ['local', 'supabase']) test(`${mode}: dated point costs preserve monthly management reports and migrate once`, async (t) => {
@@ -2241,6 +2311,18 @@ test('schedule rows use employees from the directory and respect month boundarie
   );
 });
 
+test('manual advance is optional, strictly positive, and never applies to runners', () => {
+  const row = { employeeName: 'Test Employee', days: {} };
+  const validate = (manualAdvance) => validateScheduleRows('2026-12', [{ ...row, manualAdvance }])[0].manualAdvance;
+  for (const amount of [undefined, '', '  ']) assert.equal(validate(amount), '');
+  for (const amount of [0, '0,00', '-123', '1e3', 'no', Infinity, {}, [20], '1,234', '0x10', '10000001']) {
+    assert.throws(() => validate(amount), (e) => e.status === 400 && /аванс/i.test(e.message));
+  }
+  assert.equal(validate('15,01'), '15.01');
+  assert.equal(validate(0.01), '0.01');
+  assert.equal(validateScheduleRows('2026-12', [{ ...row, rowType: 'runner', manualAdvance: '900' }])[0].manualAdvance, '');
+});
+
 test('schedule substitutions use runner rows with hours only', () => {
   const store = createTempStore();
   const owner = store.createUser({
@@ -2344,10 +2426,14 @@ for (const mode of ['local', 'supabase']) test(`${mode}: saved archived schedule
     assert.equal(before.employeeOptions.some((u) => u.id === archived.id), false);
     assert.equal(before.runnerOptions.some((u) => u.id === runner.id), false);
     const retained = before.rows.filter((r) => [archived.id, runner.id].includes(r.employeeId));
-    const rows = before.rows.map((r) => r.employeeId === active.id ? { ...r, advanceCard: '15486' } : r);
+    const rows = before.rows.map((r) => r.employeeId === active.id ? { ...r, advanceCard: '15486', manualAdvance: '500,55' } : r);
     await store.saveSchedule(actor, pointId, month, rows, before.removedEmployeeIds);
     const reloaded = await store.getSchedule(pointId, month, actor);
     assert.equal(reloaded.rows.find((r) => r.employeeId === active.id).advanceCard, '15486');
+    assert.equal(reloaded.summaryRows.find((r) => r.employeeId === active.id).manualAdvance, '500.55');
+    const oldClient = reloaded.rows.map(({ manualAdvance, ...row }) => row);
+    await store.saveSchedule(actor, pointId, month, oldClient, reloaded.removedEmployeeIds);
+    assert.equal((await store.getSchedule(pointId, month, actor)).rows.find((row) => row.employeeId === active.id).manualAdvance, '500.55');
     assert.deepEqual(reloaded.rows.filter((r) => [archived.id, runner.id].includes(r.employeeId)), retained);
     assert.equal(Boolean(local.getUserById(archived.id).archivedAt), true);
     assert.equal(reloaded.employeeOptions.some((u) => u.id === archived.id), false);
@@ -2483,6 +2569,7 @@ test('employee schedule view hides and preserves financial summary fields', () =
     employeeId: employee.id,
     advanceCard: '100',
     salaryCard: '200',
+    manualAdvance: '350',
     days: { 1: { rateRub: '10', issuedCount: '2' } },
   }]);
 
@@ -2492,6 +2579,9 @@ test('employee schedule view hides and preserves financial summary fields', () =
   assert.equal(permissionsFor(employee).canViewScheduleFinancials, false);
   assert.equal(hiddenRow.advanceCard, '');
   assert.equal(hiddenRow.salaryCard, '');
+  assert.equal(hiddenRow.manualAdvance, '');
+  assert.equal(employeeView.summaryRows[0].manualAdvance, '');
+  assert.equal(employeeView.summaryRows[0].personalSalaryTotal, 4460);
   assert.equal(hiddenRow.bonusExtra, '');
   assert.equal(hiddenRow.premiumActive, false);
   assert.equal(employeeView.employeeOptions[0].premium.active, false);
@@ -2500,6 +2590,7 @@ test('employee schedule view hides and preserves financial summary fields', () =
     employeeId: employee.id,
     advanceCard: '999',
     salaryCard: '888',
+    manualAdvance: '777',
     bonusExtra: '777',
     days: { 2: { rateRub: '11', issuedCount: '3' } },
   }]);
@@ -2510,6 +2601,7 @@ test('employee schedule view hides and preserves financial summary fields', () =
   assert.equal(permissionsFor(owner).canViewScheduleFinancials, true);
   assert.equal(ownerRow.advanceCard, '100');
   assert.equal(ownerRow.salaryCard, '200');
+  assert.equal(ownerRow.manualAdvance, '350');
   assert.equal(ownerRow.bonusExtra, '5000');
   assert.equal(ownerRow.days['2'].issuedCount, '3');
 });
